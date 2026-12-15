@@ -3,20 +3,10 @@
 // Design source: design/Sudoku-Results-Sharing-System/result-card-concepts.html
 import type { Difficulty, Variant } from "../game/engine.js";
 import type { ChallengeResult } from "../game/network.js";
+import type { PlayRecord } from "../game/records.js";
 import { stats, formatTime, type Session } from "../game/session.js";
 import { puzzlePar } from "../game/scoring.js";
-
-export type ResultView = "run" | "radar" | "tracks" | "tape" | "grid";
-export const RESULT_VIEWS: { id: ResultView; label: string; description: string }[] = [
-  { id: "run", label: "Run", description: "Your board as a chart: every square you filled, right or wrong." },
-  { id: "radar", label: "Radar", description: "Your strengths as a shape, overlaid on friends’." },
-  { id: "tracks", label: "Tracks", description: "Everyone placed on the same low-to-high scales." },
-  { id: "tape", label: "Tape", description: "A spoiler-free text line to paste into any chat." },
-  { id: "grid", label: "Grid", description: "A scorecard table when friends played the same level." },
-];
-export const DEFAULT_RESULT_VIEWS: Record<ResultView, boolean> = {
-  run: true, radar: true, tracks: true, tape: true, grid: true,
-};
+export { RESULT_VIEWS, DEFAULT_RESULT_VIEWS, type ResultView } from "./views.js";
 
 export const LEVELS: Difficulty[] = ["easy", "medium", "hard"];
 export const variantName: Record<Variant, string> = { classic: "sudoku", hue: "huedoku", jigsaw: "jigsadoku", ring: "Ringdoku" };
@@ -75,6 +65,27 @@ export function playerFromChallenge(r: ChallengeResult, variant: Variant, youId?
     reveals: r.reveals ?? 0,
     autofills: r.autofills ?? 0,
     assisted: !!r.assisted,
+    completedAt: r.completedAt,
+  };
+}
+
+/** Your result from a synced summary, for a game finished on another device.
+ *  The per-square detail (Run chart) only exists on the device you played on. */
+export function playerFromRecord(r: PlayRecord): Player {
+  return {
+    id: r.id,
+    name: "You",
+    you: true,
+    variant: r.variant,
+    difficulty: r.difficulty,
+    seconds: r.seconds,
+    accuracy: r.accuracy,
+    evaluated: null,
+    hints: r.hints,
+    checks: r.checks,
+    reveals: r.reveals,
+    autofills: r.autofills,
+    assisted: r.assisted,
     completedAt: r.completedAt,
   };
 }

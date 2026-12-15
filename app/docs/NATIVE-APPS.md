@@ -1,6 +1,6 @@
 # *doku: one product across native, web, and Discord
 
-Architecture revision: **October 8, 2026**. The owner prioritizes seamless experience, all themes/options, preservation of accounts/history/friends, full device integration, and sustainable solo maintenance over implementation speed. There is no fixed deadline. This supersedes October 7's open RN/Tauri comparison and deferral of active-game sync. This document is a proposed implementation plan: no native project, migration, production account change, build pipeline, signing setup, or store submission has been performed.
+Architecture revision: **October 8, 2026**. The owner prioritizes seamless experience, all themes/options, preservation of accounts/history/friends, full device integration, and sustainable solo maintenance over implementation speed. There is no fixed deadline. This supersedes October 7's open RN/Tauri comparison and deferral of active-game sync. The launch model was selected **November 26, 2026**. See the [renderer proof](../../native-spikes/react-native/README.md) for current development evidence.
 
 ## Direction and acceptance contract
 
@@ -165,7 +165,21 @@ One coordinator owns each shared contract; development and verification are sepa
 | 5 — release automation/platform polish/beta | Extend existing web/native compile CI; proposed `scripts/native/`, `release/manifest.json`, selected manifests/entitlements/native bridge files; proposed native release checklist | Phase 4 | Clean-checkout release builds for every target; real Mac/window/keyboard behavior; OS bars/Back/share/auth/safe areas; VoiceOver/TalkBack/large text; signed device/update evidence; authorize beta upload separately |
 | 6 — stores and continuity release | Proposed `store/apple/`, `store/google/`, support/privacy/deletion resources and release scripts | Full cross-surface continuity gate, beta/device evidence, developer/signing setup | Accurate listings/policies/assets, installed updates preserve saves, service/client version window proven. Authorized submission; actual store acceptance tracked separately |
 
-The immediate implementation slice is the RN/RN-Web/Mac compatibility-and-rendering proof, alongside the data-contract inventory that phase 3 requires. It validates the chosen direction; it is not a pretext to reopen the owner's complexity-versus-timeline decision. No package installation, native scaffolding or server migration is part of this planning revision.
+The immediate implementation slice is the RN/RN-Web/Mac compatibility-and-rendering proof, alongside the data-contract inventory that phase 3 requires. Prove the shared board in local simulator, emulator and Mac debug builds while the store accounts are prepared. Use provisional local app IDs for the harness and finalize distribution identity and bundle IDs before creating store records.
+
+## Launch model
+
+| Surface | Launch behavior |
+| --- | --- |
+| Web and Discord | Free, ad-free play. |
+| iPhone, iPad and Android | Free access to every game, theme and daily. One labeled inline ad on eligible completed-puzzle results, below Play again. Offer a permanent Remove ads purchase at a target U.S. price of $2.99. Display the store's localized price. |
+| Mac | Free and ad-free at launch. |
+
+The hypothesis is that app stores will reach a different audience. Evaluate that with store acquisition data, completed-puzzle ad impressions and purchase proceeds before changing the placement or price. Keep gameplay, progress, results and Play again available with or without an ad response.
+
+Add ads and billing behind mobile-only platform adapters after the native hosts build. Keep the slot out of the gameplay screen and prevent it from shifting results controls. Request ads only after applicable consent and confirmation that Remove ads is inactive. Offline, unknown purchase, unavailable consent and no-fill states leave the results fully usable. Use test ads and store sandbox products while developing. The first release should verify purchases and restores on the respective store account, including reinstall, pending purchases, refunds and offline launch. Cross-store purchase portability is a separate decision from gameplay account sync. [Apple App Review Guidelines](https://developer.apple.com/app-store/review/guidelines/), [StoreKit restore](https://developer.apple.com/documentation/storekit/appstore/sync()), [Google Play Billing](https://developer.android.com/google/play/billing/integrate), [AdMob consent](https://developers.google.com/admob/ios/privacy).
+
+The owner currently has an individual Apple Developer membership that renews in February and is evaluating organization enrollment. Apple provides a support route to request conversion for a founder or cofounder with organization details such as its D‑U‑N‑S Number. The owner will settle the seller identity and complete store onboarding, including applicable paid agreements, tax/banking setup and Google Play enrollment. Local debug development can proceed in parallel. [Apple account updates](https://developer.apple.com/help/account/membership/updating-your-account-information/), [App Store Connect agreements](https://developer.apple.com/help/app-store-connect/manage-agreements/sign-and-update-agreements/).
 
 ## Store preparation gates
 
@@ -185,7 +199,7 @@ Use store-delivered updates for these first releases; no over-the-air code updat
 
 ## Remaining product decisions and unverified evidence
 
-The architecture direction and maintenance priorities are selected. Decisions still needed before the corresponding release slice: launch order/minimum tested OS versions; free/paid model; legal/developer identity, bundle IDs/domain/support contact and existing store enrollment; daily-timezone/unfinished-daily retention policy; logout/account-deletion local-retention explanation; final icons and non-draft achievement art. Account continuity and all themes are required outcomes, not optional scope to drop for a faster release.
+The architecture, maintenance priorities and launch model are selected. Remaining decisions include launch order and minimum tested OS versions, legal/developer identity, bundle IDs, domain and support contact, store enrollment, purchase portability, daily-timezone and unfinished-daily retention, logout and account-deletion retention, final icons and non-draft achievement art. Account continuity and all themes are required outcomes.
 
 The compatibility matrix, chosen native modules/build provider, provider linking/recovery, sync conflict UX, signing and store requirements need implementation evidence. Browser-local data exists only where it is still available; migration must report any missing detail instead of fabricating it. Native compilation, real sign-in, cross-device saves, physical accessibility, release automation and store approval are all **unverified** at this planning stage.
 

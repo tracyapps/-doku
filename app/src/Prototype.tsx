@@ -78,15 +78,20 @@ import {
   dateKey,
   parseDailySeed,
 } from "./game/daily";
-import { addRecord, recordFromSession, type PlayRecord } from "./game/records";
+import { addRecord, latestForSeed, mergeRecords, recordFromSession, type PlayRecord } from "./game/records";
+import { defaults, isPortableKey, mergeSettings, normalizeSettings, portableOf, samePortable, type Settings, type Theme } from "./game/preferences";
+import { isNewer, latest, laterThan, shouldRestoreDiscord } from "./game/sync";
 import { consistency } from "./game/consistency";
 import {
   addPasskey,
   deleteAccount,
   downloadMyData,
   getAccountConfig,
-  getMe,
+  discordUser as rememberedDiscordUser,
+  getAccount,
+  getMyRecords,
   passkeysSupported,
+  savePreferences,
   sendMagicLink,
   signInWithPasskey,
   signInWithProvider,
@@ -98,6 +103,7 @@ import {
   pendingFriendCode,
   updateProfile,
   type AccountConfig,
+  type Preferences,
   type Profile,
 } from "./game/account";
 import {
@@ -146,12 +152,11 @@ import { LeaderboardScreen } from "./social/Leaderboard";
 import { FriendsPanel } from "./social/FriendsPanel";
 import { PlayerProfileScreen } from "./social/PlayerProfile";
 import {
-  DEFAULT_RESULT_VIEWS,
   RESULT_VIEWS,
   groupWithYou,
   playerFromChallenge,
+  playerFromRecord,
   playerFromSession,
-  type ResultView,
 } from "./results/model";
 import "@fontsource/outfit/latin-800.css";
 import "@fontsource/outfit/latin-900.css";
@@ -175,51 +180,6 @@ type Screen =
   | "terms"
   | "privacy"
   | "styleguide";
-type Theme =
-  | "night"
-  | "paper"
-  | "retro"
-  | "comic"
-  | "comic-dark"
-  | "doodle"
-  | "glass"
-  | "rounded"
-  | "rounded-dark"
-  | "contrast"
-  | "blackboard"
-  | "plum";
-type Settings = {
-  theme: Theme;
-  input: "cell" | "value";
-  timer: boolean;
-  matches: boolean;
-  ringOutlines: boolean;
-  conflicts: boolean;
-  autocheck: boolean;
-  removeNotes: boolean;
-  celebrations: boolean;
-  size: number;
-  noteSize: number;
-  weight: "theme" | number;
-  font: "theme" | "sans" | "serif" | "mono";
-  resultViews: Record<ResultView, boolean>;
-};
-const defaults: Settings = {
-  theme: "night",
-  input: "cell",
-  timer: true,
-  matches: true,
-  ringOutlines: false,
-  conflicts: false,
-  autocheck: false,
-  removeNotes: true,
-  celebrations: true,
-  size: 1,
-  noteSize: 1,
-  weight: "theme",
-  font: "theme",
-  resultViews: DEFAULT_RESULT_VIEWS,
-};
 const themeOptions: { id: Theme; label: string }[] = [
   { id: "retro", label: "Retro" },
   { id: "comic", label: "Comic book" },
@@ -261,7 +221,7 @@ const types: [Variant, string, string, typeof Hash][] = [
   ],
   [
     "ring",
-    "Ringdoku",
+    "ringdoku",
     "Linked thirds · 1–4",
     CirclesThree,
   ],
@@ -307,7 +267,20 @@ const ACTIVE = "doku.active.v1",
   RECORDS = "doku.records.v1", // PlayRecord[] — permanent game summaries
   PARKED = "doku.parked.v1", // unfinished games set aside (today's dailies, free play)
   SEEN_AWARDS = "doku.awards.seen.v1",
-  SETTINGS = "doku.settings.v1";
+  SETTINGS = "doku.settings.v1",
+  SETTINGS_AT = "doku.settings.at.v1"; // when this device last changed its settings
+/** One finished game on the History page: a local game, or a summary synced from another device. */
+type HistoryRow = {
+  id: string;
+  at: string;
+  seconds: number;
+  accuracy: number | null;
+  variant: Variant;
+  difficulty: Difficulty;
+  game: Session | PlayRecord;
+};
+/** A finished game on the results screen is a local game, or a summary from another device. */
+const isSession = (s: Session | PlayRecord): s is Session => "puzzle" in s;
 const DISCORD_APP_ID = "1548073007950602303";
 const PUBLIC_PATHS: Partial<Record<Screen, string>> = {
   home: "/",
@@ -855,14 +828,9 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
   const [playerName, setPlayerName] = useState(() =>
     readSaved<string>("doku.name.v1", ""),
   );
-  const [settings, setSettings] = useState<Settings>(() => {
-    const saved = readSaved<Partial<Settings>>(SETTINGS, {});
-    return {
-      ...defaults,
-      ...saved,
-      resultViews: { ...DEFAULT_RESULT_VIEWS, ...saved.resultViews },
-    };
-  });
+  const [settings, setSettings] = useState<Settings>(() =>
+    normalizeSettings(readSaved<unknown>(SETTINGS, {})),
+  );
   const [session, setSession] = useState<Session | null>(() =>
     readSaved(ACTIVE, null),
   );
@@ -917,6 +885,40 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
   const [profileDraft, setProfileDraft] = useState({ name: "", handle: "" });
   const [confirmDelete, setConfirmDelete] = useState(false);
   const syncedIds = useRef(new Set<string>());
+  // The account whose records have been pulled. Pushes wait for it, so a game
+  // finished on another device is never mistaken for one the server lacks.
+  const [recordsPulledFor, setRecordsPulledFor] = useState<string | null>(null);
+  const [recordsTick, setRecordsTick] = useState(0); // re-checks for games left to send
+  // When this device last changed its settings, and when the account's were
+  // last changed (null until the account has saved any). The more recent wins.
+  const [settingsAt, setSettingsAt] = useState<string | null>(() => {
+    const saved = readSaved<unknown>(SETTINGS_AT, null);
+    return typeof saved === "string" ? saved : null;
+  });
+  const remoteAt = useRef<string | null>(null);
+  const pushing = useRef(false);
+  // Asked, but not answered (offline, a slow connection, a rate limit): asked
+  // again a few times shortly, and whenever the app comes back.
+  const [accountRetry, setAccountRetry] = useState(0);
+  const accountTries = useRef(0); // timed retries so far, few at most
+  const [discordRetry, setDiscordRetry] = useState(0);
+  // The same values for work that finishes after a later render.
+  const settingsRef = useRef(settings),
+    settingsAtRef = useRef(settingsAt),
+    sessionRef = useRef(session),
+    recordsRef = useRef(records),
+    profileRef = useRef(profile);
+  const accountKnownRef = useRef(false);
+  settingsRef.current = settings;
+  settingsAtRef.current = settingsAt;
+  sessionRef.current = session;
+  recordsRef.current = records;
+  profileRef.current = profile;
+  // True once it is known whether a session is already signed in here. A
+  // request that fails is not an answer, so it stays false until one arrives.
+  const [accountKnown, setAccountKnown] = useState(false);
+  accountKnownRef.current = accountKnown;
+  const [discordUserId, setDiscordUserId] = useState("");
   const [screen, setScreen] = useState<Screen>(() => {
     const params = new URLSearchParams(location.search),
       page = params.get("page");
@@ -967,7 +969,7 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
     [celebrate, setCelebrate] = useState<number[]>([]),
     [celebrateValue, setCelebrateValue] = useState<number | null>(null),
     [busy, setBusy] = useState(false),
-    [result, setResult] = useState<Session | null>(null);
+    [result, setResult] = useState<Session | PlayRecord | null>(null);
   const [challengeId, setChallengeId] = useState<string | null>(() =>
     new URLSearchParams(location.search).get("challenge"),
   );
@@ -1026,9 +1028,167 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
   useEffect(() => {
     if (seenAwards) save(SEEN_AWARDS, seenAwards);
   }, [seenAwards]);
-  // Keep "today" current when the app comes back after midnight.
+  // ---- Settings that follow the account ----
+  /** Stamp a change made on this device: always later than anything it has seen. */
+  const stampSettings = () => {
+    const at = laterThan(latest(settingsAtRef.current, remoteAt.current));
+    settingsAtRef.current = at;
+    setSettingsAt(at);
+    save(SETTINGS_AT, at);
+  };
+  /** Take the account's settings. They go through the same steps as a change
+   *  made here, so the board being played is told too. */
+  const adoptSettings = (incoming: unknown, at: string) => {
+    remoteAt.current = at;
+    const before = settingsRef.current,
+      next = mergeSettings(before, incoming);
+    settingsAtRef.current = at;
+    setSettingsAt(at);
+    save(SETTINGS_AT, at);
+    if (samePortable(before, next)) return;
+    setSettings(next);
+    const s = sessionRef.current;
+    const toggled = (["autocheck", "conflicts"] as const).filter(
+      (k) => next[k] !== before[k],
+    );
+    if (s && !s.completedAt && toggled.length)
+      setSession((cur) =>
+        cur
+          ? {
+              ...cur,
+              events: [
+                ...cur.events,
+                ...toggled.map((k) => ({ kind: k, enabled: next[k] })),
+              ],
+            }
+          : cur,
+      );
+    if (next.input !== before.input) clearSelection();
+  };
+  const pushSettings = async () => {
+    const id = profileRef.current?.id,
+      sentAt = settingsAtRef.current;
+    if (!id || !sentAt || pushing.current) return;
+    pushing.current = true;
+    try {
+      const winner = await savePreferences(
+        portableOf(settingsRef.current),
+        sentAt,
+      );
+      if (profileRef.current?.id !== id || !winner) return;
+      // Only while nothing newer was changed here while the request was away.
+      if (settingsAtRef.current === sentAt)
+        adoptSettings(winner.settings, winner.changedAt);
+      else remoteAt.current = winner.changedAt;
+    } catch {
+      // offline: the next change, or coming back to the app, tries again
+    } finally {
+      pushing.current = false;
+    }
+  };
+  /** Bring this device and the account's settings together: the more recent change wins. */
+  const applyAccount = (remote: Preferences) => {
+    if (!remote) {
+      // No device has saved settings for this account yet. This device's become
+      // the starting point everywhere, unless it never moved from the defaults.
+      remoteAt.current = null;
+      if (settingsAtRef.current) void pushSettings();
+      else if (!samePortable(settingsRef.current, defaults)) stampSettings();
+      return;
+    }
+    remoteAt.current = remote.changedAt;
+    if (isNewer(settingsAtRef.current, remote.changedAt))
+      void pushSettings(); // a change made here never reached the account
+    else adoptSettings(remote.settings, remote.changedAt);
+  };
+  // Send this device's settings when they are newer than what the account has.
   useEffect(() => {
-    const refresh = () => setToday(dateKey());
+    if (!profile?.id || !isNewer(settingsAt, remoteAt.current)) return;
+    const timer = setTimeout(() => void pushSettings(), 400);
+    return () => clearTimeout(timer);
+  }, [profile?.id, settings, settingsAt]);
+  // Signing out ends this device's say over an account's settings: the next
+  // account to sign in here starts from that account's own.
+  const signedInAs = useRef<string | null>(null);
+  useEffect(() => {
+    const id = profile?.id ?? null,
+      was = signedInAs.current;
+    signedInAs.current = id;
+    if (was && !id) {
+      remoteAt.current = null;
+      settingsAtRef.current = null;
+      setSettingsAt(null);
+      save(SETTINGS_AT, null);
+    }
+  }, [profile?.id]);
+  // ---- Finished games, to and from the account ----
+  const pullRecords = async () => {
+    const incoming = await getMyRecords();
+    incoming.forEach((r) => syncedIds.current.add(r.id));
+    const local = recordsRef.current,
+      merged = mergeRecords(local, incoming);
+    if (merged === local) return;
+    // Badges earned on another device arrive quietly; only ones earned here are announced.
+    const here = new Set(evaluate({ records: local, today }).map((a) => a.key));
+    const arrived = evaluate({ records: merged, today })
+      .filter((a) => !here.has(a.key))
+      .map((a) => a.key);
+    setSeenAwards((seen) =>
+      seen && arrived.length ? [...new Set([...seen, ...arrived])] : seen,
+    );
+    setRecords(merged);
+  };
+  /** Back after a while: pick up settings and finished games from other devices. */
+  const syncOnReturn = async () => {
+    try {
+      if (!profileRef.current) {
+        if (accountKnownRef.current) return;
+        // The account could not be reached when the app opened: ask again.
+        let config: AccountConfig;
+        try {
+          config = await getAccountConfig();
+        } catch {
+          return;
+        }
+        setAccountConfig(config);
+        if (!config.enabled) {
+          setAccountKnown(true);
+          return;
+        }
+      }
+      const me = await getAccount();
+      setAccountKnown(true);
+      if (!me) {
+        setProfile((p) => (p ? null : p)); // the session ended, or a guest
+        return;
+      }
+      setProfile((p) =>
+        p && JSON.stringify(p) === JSON.stringify(me.profile) ? p : me.profile,
+      );
+      applyAccount(me.preferences);
+      await pullRecords();
+      setRecordsTick((t) => t + 1); // a game that failed to send earlier gets another try
+    } catch {
+      // offline: nothing from another device can be seen yet
+    }
+  };
+  const syncOnReturnRef = useRef<() => void>(() => {});
+  syncOnReturnRef.current = () => void syncOnReturn();
+  // Coming back to the app: keep "today" current after midnight and pick up
+  // what changed on other devices. The focus events a page load itself fires
+  // are not a return, and a quick tab switch doesn't need a second sync.
+  useEffect(() => {
+    const opened = Date.now();
+    let last = 0;
+    const refresh = () => {
+      setToday(dateKey());
+      const now = Date.now();
+      // Leaving (hidden, or the page going away) is not coming back.
+      if (document.visibilityState !== "visible") return;
+      if (now - opened < 10000 || now - last < 10000) return;
+      last = now;
+      syncOnReturnRef.current();
+    };
     document.addEventListener("visibilitychange", refresh);
     window.addEventListener("focus", refresh);
     return () => {
@@ -1051,44 +1211,95 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
     setSeenAwards([...seenAwards, ...fresh.map((a) => a.key)]);
   }, [awards]);
   // Accounts: find out if sign-in is available, and who (if anyone) is here.
+  // A request that fails has not answered, so nothing is concluded from it: a
+  // signed-in player is not shown as signed out because one request was lost
+  // (offline, a slow connection, a rate limit). It is asked again a few
+  // seconds later, and whenever the app comes back.
   useEffect(() => {
     let live = true;
     (async () => {
-      const config = await getAccountConfig();
+      let config: AccountConfig;
+      try {
+        config = await getAccountConfig();
+      } catch {
+        return;
+      }
       if (!live) return;
       setAccountConfig(config);
-      if (!config.enabled) return;
-      const me = await getMe().catch(() => null);
-      if (live && me) setProfile(me);
+      if (config.enabled) {
+        let me: Awaited<ReturnType<typeof getAccount>>; // null for a guest
+        try {
+          me = await getAccount();
+        } catch {
+          return;
+        }
+        if (!live) return;
+        if (me) {
+          setProfile(me.profile);
+          applyAccount(me.preferences);
+        }
+      }
+      if (live) setAccountKnown(true);
     })();
     return () => {
       live = false;
     };
-  }, []);
+  }, [accountRetry]);
+  // Still unanswered: ask again in a few seconds, a few times at most. After
+  // that the app stops guessing and offers sign-in as for any guest, and asks
+  // again when the app comes back.
+  const [accountSettled, setAccountSettled] = useState(false);
+  useEffect(() => {
+    if (accountKnown) return;
+    if (accountTries.current >= 4) {
+      setAccountSettled(true);
+      return;
+    }
+    const timer = setTimeout(
+      () => {
+        accountTries.current += 1;
+        setAccountRetry((n) => n + 1);
+      },
+      accountTries.current ? 10000 : 3000,
+    );
+    return () => clearTimeout(timer);
+  }, [accountKnown, accountRetry]);
+  // Sign-in is offered once the account has answered, or has given up being asked.
+  const accountDecided = accountKnown || accountSettled;
   useEffect(() => {
     if (profile)
       setProfileDraft({ name: profile.name || "", handle: profile.handle || "" });
   }, [profile?.id]);
-  // Sync: whenever signed in and there are records the server hasn't seen,
-  // send them and merge back anything from other devices.
+  // Sync finished games: pull first, so games finished on other devices show
+  // up at once, then send only what the server is missing.
   useEffect(() => {
-    if (!profile) return;
-    const unsent = records.filter((r) => !syncedIds.current.has(r.id));
-    if (!unsent.length && syncedIds.current.size) return;
+    const id = profile?.id;
+    if (!id || recordsPulledFor === id) return;
     let live = true;
+    pullRecords()
+      .then(() => {
+        if (live) setRecordsPulledFor(id);
+      })
+      .catch(() => undefined); // offline: retried when the app comes back
+    return () => {
+      live = false;
+    };
+  }, [profile?.id, recordsPulledFor]);
+  useEffect(() => {
+    const id = profile?.id;
+    if (!id || recordsPulledFor !== id) return;
+    const unsent = records.filter((r) => !syncedIds.current.has(r.id));
+    if (!unsent.length) return;
     syncRecords(unsent)
       .then(({ records: all, rejected }) => {
         if (rejected)
           console.warn(`*doku: the server rejected ${rejected} saved result(s).`);
-        if (!live) return;
-        all.forEach((r) => syncedIds.current.add(r.id));
-        setRecords((local) => all.reduce(addRecord, local));
+        if (profileRef.current?.id !== id) return; // signed out, or another account, meanwhile
+        [...unsent, ...all].forEach((r) => syncedIds.current.add(r.id));
+        setRecords((local) => mergeRecords(local, all));
       })
-      .catch(() => undefined); // offline is fine; it retries next change
-    return () => {
-      live = false;
-    };
-  }, [profile?.id, records]);
+      .catch(() => undefined); // offline is fine; the next change or return retries
+  }, [profile?.id, recordsPulledFor, records, recordsTick]);
   const accountAction = async (fn: () => Promise<void>) => {
     setAccountBusy(true);
     setAccountNote("");
@@ -1102,7 +1313,12 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
       setAccountBusy(false);
     }
   };
-  const refreshProfile = async () => setProfile(await getMe());
+  const refreshProfile = async () => {
+    const me = await getAccount();
+    if (!me) throw new Error("Sign-in didn’t finish. Please try again.");
+    setProfile(me.profile);
+    applyAccount(me.preferences);
+  };
   // Text inputs: the phone-frame preview needs its simulated-keyboard input.
   const Field = (preview ? KeyboardInput : "input") as "input";
   useEffect(() => {
@@ -1123,7 +1339,10 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
   useEffect(() => {
     initializeDiscord()
       .then((s) => {
-        if (s.status === "connected" && s.username) setPlayerName(s.username);
+        // Only fills in a name that was never chosen: a name you set yourself stays.
+        if (s.status === "connected" && s.username)
+          setPlayerName((name) => name || s.username!);
+        setDiscordUserId(s.userId ?? "");
         if (s.challengeId) setChallengeId(s.challengeId);
         if (s.status === "unavailable")
           setDiscord(
@@ -1134,6 +1353,44 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
         setDiscord("Discord could not connect. Solo play is available."),
       );
   }, []);
+  // Inside Discord, a player who signed in here before is signed back in on
+  // the next launch with no button: the same Discord user, never a new account.
+  useEffect(() => {
+    if (
+      !inDiscord ||
+      !discordUserId ||
+      !accountKnown ||
+      profile ||
+      discordRetry > 2
+    )
+      return;
+    if (!shouldRestoreDiscord(discordUserId, rememberedDiscordUser.get()))
+      return;
+    let live = true,
+      again: ReturnType<typeof setTimeout> | undefined;
+    signInWithDiscordActivity(true)
+      .then(() => getAccount())
+      .then((me) => {
+        if (!live || !me) return;
+        setProfile(me.profile);
+        applyAccount(me.preferences);
+      })
+      .catch((e: { status?: number }) => {
+        if (!live) return;
+        // The *doku account this Discord user had linked is gone: stop trying.
+        if (e?.status === 404) rememberedDiscordUser.clear();
+        // Discord or the server could not be reached just now: try again later.
+        else
+          again = setTimeout(
+            () => setDiscordRetry((n) => n + 1),
+            5000 * (discordRetry + 1),
+          );
+      });
+    return () => {
+      live = false;
+      clearTimeout(again);
+    };
+  }, [inDiscord, discordUserId, accountKnown, profile, discordRetry]);
   useEffect(() => {
     let cancelled = false;
     getRoadmap()
@@ -1212,6 +1469,8 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
     value: Settings[K],
   ) => {
     setSettings((s) => ({ ...s, [key]: value }));
+    // Number and note sizes suit one screen; everything else follows the account.
+    if (isPortableKey(key)) stampSettings();
     if (
       (key === "autocheck" || key === "conflicts") &&
       session &&
@@ -1269,9 +1528,10 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
   const openDaily = (level: Difficulty) => {
     const seed = dailySeed(today, level);
     if (session?.puzzle.seed === seed && !session.completedAt) return go("game");
-    const done = history.find((s) => s.puzzle.seed === seed);
+    // Finished on any device: the newest result opens, as a full one when it was played here.
+    const done = latestForSeed(records, seed);
     if (done) {
-      setResult(done);
+      setResult(history.find((s) => s.id === done.id) ?? done);
       return go("results");
     }
     park(session);
@@ -1604,13 +1864,17 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
       .catch((e: Error) => notify(e.message));
   }, [profile, pendingFriend]);
   // Viewing a challenge result: load friends' results for the comparisons.
+  // Viewing a challenge result: load friends' results for the comparisons.
+  const resultChallengeId =
+    screen === "results" && result && isSession(result)
+      ? result.challenge?.id
+      : undefined;
   useEffect(() => {
-    const id = screen === "results" ? result?.challenge?.id : undefined;
-    if (!id || challengeData?.id === id) return;
-    getChallenge(id)
+    if (!resultChallengeId || challengeData?.id === resultChallengeId) return;
+    getChallenge(resultChallengeId)
       .then(setChallengeData)
       .catch(() => undefined);
-  }, [screen, result?.challenge?.id, challengeData?.id]);
+  }, [resultChallengeId, challengeData?.id]);
   const friends = async () => {
     const id = session?.challenge?.id || challengeId;
     setSheet(null);
@@ -1774,34 +2038,91 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
     return groupWithYou(you, others);
   };
   const anyResultView = RESULT_VIEWS.some((v) => settings.resultViews[v.id]);
-  const renderResult = (s: Session) => {
-    const st = stats(s);
+  // Every finished game on the History page: the ones played here, plus the
+  // summaries of ones finished on another device.
+  const historyRows = useMemo<HistoryRow[]>(
+    () =>
+      [
+        ...history.map((s): HistoryRow => ({
+          id: s.id,
+          at: s.completedAt || s.startedAt,
+          seconds: s.seconds,
+          accuracy: stats(s).accuracy,
+          variant: s.puzzle.variant,
+          difficulty: s.puzzle.difficulty,
+          game: s,
+        })),
+        ...records.flatMap((r): HistoryRow[] =>
+          history.some((s) => s.id === r.id)
+            ? []
+            : [
+                {
+                  id: r.id,
+                  at: r.completedAt,
+                  seconds: r.seconds,
+                  accuracy: r.accuracy,
+                  variant: r.variant,
+                  difficulty: r.difficulty,
+                  game: r,
+                },
+              ],
+        ),
+      ].sort((a, b) => b.at.localeCompare(a.at)),
+    [history, records],
+  );
+  const renderResult = (s: Session | PlayRecord) => {
+    // A game finished on another device arrives as a summary only: it has no
+    // square-by-square chart, and nothing left to add to a challenge.
+    const st = isSession(s)
+      ? stats(s)
+      : {
+          accuracy: s.accuracy,
+          evaluated: 0,
+          hints: s.hints,
+          reveals: s.reveals,
+          checks: s.checks,
+          autofills: s.autofills,
+          assisted: s.assisted,
+        };
+    const { variant, difficulty, completedAt, seconds } = isSession(s)
+      ? {
+          variant: s.puzzle.variant,
+          difficulty: s.puzzle.difficulty,
+          completedAt: s.completedAt || s.startedAt,
+          seconds: s.seconds,
+        }
+      : s;
     return (
       <>
         <p className="eyebrow">YOUR KIND OF WIN</p>
         <h1 className="page-title">Beautifully solved.</h1>
         <p className="muted">
-          {labels[s.puzzle.variant]} · {s.puzzle.difficulty} ·{" "}
-          {new Date(s.completedAt || s.startedAt).toLocaleDateString(
-            undefined,
-            { month: "short", day: "numeric" },
-          )}
+          {labels[variant]} · {difficulty} ·{" "}
+          {new Date(completedAt).toLocaleDateString(undefined, {
+            month: "short",
+            day: "numeric",
+          })}
         </p>
         {anyResultView && (
           <ResultViews
             theme={settings.theme}
             enabled={settings.resultViews}
-            session={s}
-            group={resultGroup(s)}
+            session={isSession(s) ? s : undefined}
+            group={isSession(s) ? resultGroup(s) : [playerFromRecord(s)]}
           />
         )}
+        {!isSession(s) && settings.resultViews.run && (
+          <p className="muted">
+            The square-by-square chart is only kept on the device you played on.
+          </p>
+        )}
         {!anyResultView && (
-        <div className="result-grid">
-          <div>
-            <Timer />
-            <strong>{formatTime(s.seconds)}</strong>
-            <span>Active time</span>
-          </div>
+          <div className="result-grid">
+            <div>
+              <Timer />
+              <strong>{formatTime(seconds)}</strong>
+              <span>Active time</span>
+            </div>
           <div>
             <CheckCircle />
             <strong>{st.accuracy === null ? "—" : `${st.accuracy}%`}</strong>
@@ -1839,15 +2160,17 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
         <details>
           <summary>What goes into your result?</summary>
           <p>
-            Accuracy measures the first pen entry in each of {st.evaluated}{" "}
-            evaluated squares. Revealed squares are excluded. Notes and erasures
-            do not count as guesses.
+            Accuracy measures the first pen entry in each{" "}
+            {isSession(s) ? `of ${st.evaluated} evaluated squares` : "evaluated square"}
+            . Revealed squares are excluded. Notes and erasures do not count as
+            guesses.
           </p>
           <p>
             {st.autofills} note autofills · {st.reveals} reveals.{" "}
-            {s.events.some((e) => e.kind === "autocheck" && e.enabled)
-              ? "Automatic answer checking was used."
-              : "Automatic answer checking was not used."}
+            {isSession(s) &&
+              (s.events.some((e) => e.kind === "autocheck" && e.enabled)
+                ? "Automatic answer checking was used."
+                : "Automatic answer checking was not used.")}
           </p>
           <p>
             Time counts while the board is open and this tab is visible. Results
@@ -1855,7 +2178,7 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
             play. Compare speed within the same level.
           </p>
         </details>
-        {s.challenge && !s.submitted && (
+        {isSession(s) && s.challenge && !s.submitted && (
           <button
             className="primary wide"
             disabled={busy}
@@ -1864,14 +2187,18 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
             Add my result to the challenge <ArrowRight />
           </button>
         )}
-        {s.submitted && <p className="success">Your result has been shared.</p>}
-        <button
-          className="primary wide"
-          disabled={busy}
-          onClick={() => share(s)}
-        >
-          <Users size={21} /> Challenge a friend
-        </button>
+        {isSession(s) && s.submitted && (
+          <p className="success">Your result has been shared.</p>
+        )}
+        {isSession(s) && (
+          <button
+            className="primary wide"
+            disabled={busy}
+            onClick={() => share(s)}
+          >
+            <Users size={21} /> Challenge a friend
+          </button>
+        )}
         {shareUrl && (
           <a className="share-link" href={shareUrl}>
             {shareUrl}
@@ -2005,7 +2332,7 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
                   {profile.name || (profile.handle ? `@${profile.handle}` : "Profile")}
                 </span>
               </a>
-            ) : accountConfig?.enabled ? (
+            ) : accountDecided && accountConfig?.enabled ? (
               <a
                 className="sign-in-link"
                 href={PUBLIC_PATHS.profile}
@@ -2393,7 +2720,8 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
               <div className="daily-levels">
                 {DAILY_LEVELS.map((level) => {
                   const seed = dailySeed(today, level);
-                  const done = history.find((s) => s.puzzle.seed === seed);
+                  // Finished on any device, so the newest result is the one shown.
+                  const done = latestForSeed(records, seed);
                   const going =
                     (session?.puzzle.seed === seed && !session.completedAt) ||
                     !!parked[seed];
@@ -2843,13 +3171,16 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
           <h1 className="page-title">
             {profile?.name || playerName || "Your profile"}
           </h1>
-          {accountConfig?.enabled && !profile && pendingFriend && (
+          {accountDecided && accountConfig?.enabled && !profile && pendingFriend && (
             <p className="account-note invite-pending" role="status">
               A friend invited you. Sign in below and you’ll be added as
               friends automatically.
             </p>
           )}
-          {accountConfig?.enabled && (
+          {/* Sign-in is offered once it is known that no one is signed in
+              here, or the account could not be reached at all; an unanswered
+              request that may still be answered is not "signed out". */}
+          {accountDecided && accountConfig?.enabled && (
             <section className="account-card" aria-labelledby="account-title">
               {!profile ? (
                 <>
@@ -3195,7 +3526,7 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
           <Back />
           <p className="eyebrow">YOUR COLLECTION OF LITTLE WINS</p>
           <h1 className="page-title">Puzzle history</h1>
-          {!history.length ? (
+          {!historyRows.length ? (
             <div className="empty-state">
               <ClockCounterClockwise size={48} />
               <h2>Your first win belongs here.</h2>
@@ -3209,18 +3540,18 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
             </div>
           ) : (
             <div className="history-list">
-              {history.map((s) => (
+              {historyRows.map((row) => (
                 <button
-                  key={s.id}
+                  key={row.id}
                   onClick={() => {
-                    setResult(s);
+                    setResult(row.game);
                     go("results");
                   }}
                 >
                   <span className="history-icon">
-                    {s.puzzle.variant === "hue" ? (
+                    {row.variant === "hue" ? (
                       <Palette />
-                    ) : s.puzzle.variant === "jigsaw" ? (
+                    ) : row.variant === "jigsaw" ? (
                       <PuzzlePiece />
                     ) : (
                       <Hash />
@@ -3228,14 +3559,14 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
                   </span>
                   <span>
                     <strong>
-                      {labels[s.puzzle.variant]}{" "}
+                      {labels[row.variant]}{" "}
                       <small className="capitalize">
-                        · {s.puzzle.difficulty}
+                        · {row.difficulty}
                       </small>
                     </strong>
                     <small>
-                      {new Date(s.completedAt!).toLocaleDateString()} ·{" "}
-                      {formatTime(s.seconds)} · {stats(s).accuracy ?? "—"}%
+                      {new Date(row.at).toLocaleDateString()} ·{" "}
+                      {formatTime(row.seconds)} · {row.accuracy ?? "—"}%
                       accuracy
                     </small>
                   </span>
@@ -3331,7 +3662,9 @@ export function DokuApp({ preview = false }: { preview?: boolean }) {
               theme={settings.theme}
               enabled={{ ...settings.resultViews, run: false, tape: false }}
               group={(() => {
-                const mine = (session || result)?.challenge?.attemptId;
+                // The attempt to show as "you"; a result from another device has none.
+                const own = session || result;
+                const mine = own && isSession(own) ? own.challenge?.attemptId : undefined;
                 const all = challengeData.results.map((r) =>
                   playerFromChallenge(r, challengeData.variant, mine),
                 );

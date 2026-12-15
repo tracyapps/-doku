@@ -3,6 +3,7 @@
 import test from 'node:test'; import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os'; import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 test('Discord Activity sign-in finds, links, or creates the account', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'doku-dact-'));
@@ -11,6 +12,7 @@ test('Discord Activity sign-in finds, links, or creates the account', async () =
   const users: Record<string, object> = {
     'code-a': { id: '111', username: 'tapps', global_name: 'Tapps', avatar: null },
     'code-b': { id: '222', username: 'sue', global_name: 'Sue', avatar: null, email: 'Sue@Example.com', verified: true },
+    'code-c': { id: '333', username: 'newbie', global_name: 'Newbie', avatar: null }, // never connected
   };
   const realFetch = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -21,7 +23,7 @@ test('Discord Activity sign-in finds, links, or creates the account', async () =
     }
     if (url === 'https://discord.com/api/oauth2/@me') {
       const tok = String((init?.headers as Record<string, string>).Authorization).replace('Bearer ', '');
-      return tok === 'tok-code-a' ? Response.json({ application: { id: '1548073007950602303' }, scopes: ['identify'] })
+      return tok.startsWith('tok-code-') ? Response.json({ application: { id: '1548073007950602303' }, scopes: ['identify'] }) // issued to our app
         : tok === 'other-app' ? Response.json({ application: { id: '999' }, scopes: ['identify'] })
         : new Response('no', { status: 401 });
     }
@@ -76,6 +78,30 @@ test('Discord Activity sign-in finds, links, or creates the account', async () =
 
     // A bad code is refused cleanly.
     assert.equal((await signIn('nope')).status, 401);
+
+    // A later launch restoring its session (create: false): a Discord user who
+    // is already connected is signed in with the launch-time token, and the
+    // reply says which Discord user it was.
+    const accounts = () => {
+      const db = new DatabaseSync(process.env.AUTH_SQLITE_FILE!, { readOnly: true });
+      try { return (db.prepare('select count(*) as n from user').get() as { n: number }).n; } finally { db.close(); }
+    };
+    const had = accounts();
+    const restore = await realFetch(`${base}/api/account/discord-activity`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...discordOrigin }, body: JSON.stringify({ access_token: 'tok-code-a', create: false }) });
+    assert.equal(restore.status, 200);
+    const restored = await restore.json();
+    assert.equal(restored.discordId, '111');
+    assert.equal((await me(restored.token)).id, p1.id);
+    // A Discord user who never connected an account gets nothing: no account
+    // is created for them, and no existing one is linked.
+    assert.equal((await realFetch(`${base}/api/account/discord-activity`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...discordOrigin }, body: JSON.stringify({ access_token: 'tok-code-c', create: false }) })).status, 404);
+    assert.equal(accounts(), had);
+    // Asking for a sign-in (no flag) still makes one for them, as before.
+    assert.equal((await signIn('code-c')).status, 200);
+    assert.equal(accounts(), had + 1);
+    // The flag is true or false, nothing else.
+    const odd = await realFetch(`${base}/api/account/discord-activity`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...discordOrigin }, body: JSON.stringify({ code: 'code-a', create: 'yes' }) });
+    assert.equal(odd.status, 400);
   } finally {
     console.log = log; globalThis.fetch = realFetch;
     await new Promise<void>((r) => server.close(() => r()));

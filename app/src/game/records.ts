@@ -58,6 +58,24 @@ export function addRecord(list: PlayRecord[], r: PlayRecord): PlayRecord[] {
   return [...list, r].sort((a, b) => a.completedAt.localeCompare(b.completedAt));
 }
 
+/** Fold in records from the account, once each (by id), oldest → newest.
+ *  Returns the same list when nothing is new, so callers can skip re-rendering. */
+export function mergeRecords(local: PlayRecord[], incoming: PlayRecord[]): PlayRecord[] {
+  const ids = new Set(local.map((r) => r.id));
+  const fresh: PlayRecord[] = [];
+  for (const r of incoming) if (!ids.has(r.id)) { ids.add(r.id); fresh.push(r); }
+  if (!fresh.length) return local;
+  return [...local, ...fresh].sort((a, b) => a.completedAt.localeCompare(b.completedAt));
+}
+
+/** The latest finish of one puzzle seed, on this device or any other. */
+export function latestForSeed(records: PlayRecord[], seed: string): PlayRecord | null {
+  let found: PlayRecord | null = null;
+  for (const r of records)
+    if (r.seed === seed && (!found || r.completedAt > found.completedAt)) found = r;
+  return found;
+}
+
 /** Days (YYYY-MM-DD) on which at least one of that day's dailies was finished. */
 export function dailyDays(records: PlayRecord[]): Set<string> {
   return new Set(records.flatMap((r) => (r.kind === 'daily' && r.daily ? [r.daily] : [])));

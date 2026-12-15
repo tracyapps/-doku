@@ -43,40 +43,63 @@ export type AccountConfig = {
 
 async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const token = readToken();
-  const response = await fetch(`/api${path}`, {
-    ...init,
-    credentials: "same-origin",
-    headers: {
-      ...(init.body ? { "Content-Type": "application/json" } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...init.headers,
-    },
-  });
+  const send = (authorized: boolean) =>
+    fetch(`/api${path}`, {
+      ...init,
+      credentials: "same-origin",
+      headers: {
+        ...(init.body ? { "Content-Type": "application/json" } : {}),
+        ...(authorized && token ? { Authorization: `Bearer ${token}` } : {}),
+        ...init.headers,
+      },
+    });
+  let response = await send(true);
+  // A saved token takes the place of the session cookie on every request, even
+  // once its own session has ended. So for your own account, a 401 while a
+  // token was sent is retried on the cookie alone, and that token is dropped.
+  if (response.status === 401 && token && path.startsWith("/me")) {
+    writeToken(null);
+    response = await send(false);
+  }
   const data = await response.json().catch(() => ({}));
   if (!response.ok)
     throw Object.assign(new Error(data.error || "Something went wrong. Please try again."), { status: response.status });
   return data as T;
 }
 
-export const getAccountConfig = () =>
-  api<AccountConfig>("/account/config").catch((): AccountConfig => ({ enabled: false, providers: {} }));
+/** How sign-in is available here. Throws when the service can't be reached:
+ *  that is not an answer, while `enabled: false` means accounts are off. */
+export const getAccountConfig = () => api<AccountConfig>("/account/config");
 
-/** The signed-in profile, or null for guests. */
-export async function getMe(): Promise<Profile | null> {
+/** The account's settings that follow you between devices, or null before any device has saved them. */
+export type Preferences = { settings: Record<string, unknown>; changedAt: string } | null;
+/** The signed-in profile with the account's synced settings, or null for guests. */
+export async function getAccount(): Promise<{ profile: Profile; preferences: Preferences } | null> {
   try {
-    return (await api<{ profile: Profile }>("/me")).profile;
+    const { profile, preferences } = await api<{ profile: Profile; preferences: Preferences }>("/me");
+    return { profile, preferences };
   } catch (e) {
     if ((e as { status?: number }).status === 401) return null;
     throw e;
   }
 }
+/** The signed-in profile, or null for guests. */
+export async function getMe(): Promise<Profile | null> {
+  return (await getAccount())?.profile ?? null;
+}
 
 export const updateProfile = (patch: Partial<Pick<Profile, "name" | "handle" | "featuredBadges" | "publicProfile">>) =>
   api<{ profile: Profile }>("/me/profile", { method: "PUT", body: JSON.stringify(patch) }).then((r) => r.profile);
 
+/** Every finished game saved to the account, from every device. */
+export const getMyRecords = () =>
+  api<{ records: PlayRecord[] }>(`/me/records?ringLayouts=${encodeURIComponent(ringLayoutVersions.join(","))}`).then((r) => r.records);
 /** Send local records the server may not have; get back the full list. */
 export const syncRecords = (records: PlayRecord[]) =>
   api<{ records: PlayRecord[]; added: number; rejected: number }>("/me/records", { method: "POST", body: JSON.stringify({ records, ringLayouts: ringLayoutVersions }) });
+/** Save the settings that follow the account. `changedAt` is the time of the change, so the most recent one wins. */
+export const savePreferences = (settings: Record<string, unknown>, changedAt: string) =>
+  api<Preferences>("/me/preferences", { method: "PUT", body: JSON.stringify({ settings, changedAt }) });
 
 export async function downloadMyData() {
   const token = readToken();
@@ -94,35 +117,67 @@ export async function downloadMyData() {
 export async function deleteAccount() {
   await api("/me", { method: "DELETE" });
   writeToken(null);
+  discordUser.clear();
 }
 
 export async function signOut() {
-  await authClient.signOut().catch(() => undefined);
+  const token = readToken();
+  // Forget the token first: sent with the request below, it would take the
+  // place of the cookie, and the cookie's session would stay signed in.
   writeToken(null);
+  discordUser.clear();
+  await authClient.signOut().catch(() => undefined);
+  if (token)
+    // The Discord Activity signs in with the token alone, so end that session too.
+    await fetch("/api/auth/sign-out", { method: "POST", headers: { Authorization: `Bearer ${token}` } }).catch(() => undefined);
 }
 
 const back = "/profile/";
 export async function sendMagicLink(email: string) {
+  beforeRedirectSignIn();
   const { error } = await authClient.signIn.magicLink({ email, callbackURL: back, errorCallbackURL: `${back}?signin=error` });
   if (error) throw new Error(error.message || "Couldn't send the link. Check the address and try again.");
 }
 export async function signInWithPasskey() {
   const result = await authClient.signIn.passkey();
-  if (result?.error) throw new Error(result.error.message || "Passkey sign-in didn't finish.");
+  if (result?.error) throw new Error(result.error.message || "Passkey sign-in didn’t finish.");
 }
+// A sign-in that finishes with a redirect (email link, Discord, Apple) sets a
+// session cookie the page never sees as a token, so an older token must not be
+// left behind to take its place.
+const beforeRedirectSignIn = () => writeToken(null);
 export async function addPasskey() {
   const result = await authClient.passkey.addPasskey({ name: "*doku" });
   if (result?.error) throw new Error(result.error.message || "Couldn't add a passkey.");
 }
+// The Discord user who last signed in to *doku inside the Discord Activity on
+// this device. The next launch can then sign them back in without a button.
+const DISCORD_USER = "doku.auth.discordUser.v1";
+const readDiscordUser = () => {
+  try { return localStorage.getItem(DISCORD_USER) || ""; } catch { return ""; }
+};
+export const discordUser = {
+  get: readDiscordUser,
+  set: (id: string) => { try { localStorage.setItem(DISCORD_USER, id); } catch { /* private mode */ } },
+  clear: () => { try { localStorage.removeItem(DISCORD_USER); } catch { /* private mode */ } },
+};
 /** Inside the Discord Activity: sign in through the Discord SDK instead of
- *  a redirect (Discord blocks redirects inside its frame). */
-export async function signInWithDiscordActivity() {
+ *  a redirect (Discord blocks redirects inside its frame). With `silent`, no
+ *  prompt is shown and only an account this Discord user already connected
+ *  is signed in to; nothing is ever created. */
+export async function signInWithDiscordActivity(silent = false) {
   const { discordSignIn } = await import("./network.js");
-  const credentials = await discordSignIn(); // throws with Discord's reason
-  const { token } = await api<{ token: string }>("/account/discord-activity", { method: "POST", body: JSON.stringify(credentials) });
+  const credentials = await discordSignIn({ silent }); // throws with Discord's reason
+  const { token, discordId } = await api<{ token: string; discordId: string }>("/account/discord-activity", {
+    method: "POST",
+    body: JSON.stringify(silent ? { ...credentials, create: false } : credentials),
+  });
   writeToken(token);
+  discordUser.set(discordId);
+  return discordId;
 }
 export async function signInWithProvider(provider: "discord" | "apple") {
+  beforeRedirectSignIn();
   const result = await authClient.signIn.social({ provider, callbackURL: back, errorCallbackURL: `${back}?signin=error` });
   if (result?.error) {
     const name = provider === "discord" ? "Discord" : "Apple";

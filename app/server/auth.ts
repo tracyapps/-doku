@@ -69,6 +69,17 @@ export const dokuSchema = {
         data: { type: "string", required: true }, // the full PlayRecord JSON
       },
     },
+    // One row per player: the settings that follow the account between
+    // devices (theme, filling order, gameplay toggles, typography, result
+    // displays). Screen-size settings stay on their device and are never stored.
+    preference: {
+      fields: {
+        userId: { type: "string", required: true, unique: true, references: { model: "user", field: "id", onDelete: "cascade" } },
+        data: { type: "string", required: true }, // JSON
+        changedAt: { type: "string", required: true }, // ISO time, from the device that made the change
+        updatedAt: { type: "date", required: true },
+      },
+    },
   },
 } satisfies BetterAuthPlugin;
 

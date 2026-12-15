@@ -1,9 +1,10 @@
-// Signed-in player endpoints: profile, synced play records, export, delete.
+// Signed-in player endpoints: profile, synced play records and settings, export, delete.
 // Every route here requires a session (cookie or bearer token).
 import express from "express";
 import { fromNodeHeaders } from "better-auth/node";
 import { auth, accountProviders } from "./auth.js";
 import { VARIANTS } from "../src/game/engine.js";
+import { portableSettings } from "../src/game/preferences.js";
 import { ringLayoutForSeed } from "../src/game/ringdoku.js";
 import type { PlayRecord } from "../src/game/records.js";
 import { boardRoutes, deleteFriendships, friendRoutes } from "./social.js";
@@ -15,6 +16,7 @@ const fail = (message: string, status = 400): never => {
 const adapter = async () => (await auth.$context).adapter;
 
 const KINDS = ["daily", "free", "challenge"], LEVELS = ["easy", "medium", "hard"];
+const CLOCK_SKEW_MS = 2 * 60 * 1000; // a device clock further ahead than this is trimmed to it
 const iso = (v: unknown) => typeof v === "string" && !Number.isNaN(Date.parse(v));
 const day = (v: unknown) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
 const count = (v: unknown) => Number.isInteger(v) && (v as number) >= 0 && (v as number) < 100000;
@@ -63,9 +65,10 @@ export function accountRouter() {
   // session token for the bearer header.
   router.post("/account/discord-activity", async (req, res, next) => {
     try {
-      const { code, access_token } = req.body ?? {};
+      const { code, access_token, create } = req.body ?? {};
       const clientId = process.env.DISCORD_CLIENT_ID, clientSecret = process.env.DISCORD_CLIENT_SECRET;
       if (!clientId || !clientSecret) fail("Discord sign-in isn’t set up on this server.", 503);
+      if (create !== undefined && typeof create !== "boolean") fail("Invalid request.");
       let token: { access_token: string; refresh_token?: string; scope?: string };
       if (typeof code === "string" && code && code.length <= 2048) {
         const tokenRes = await fetch("https://discord.com/api/oauth2/token", {
@@ -92,6 +95,9 @@ export function accountRouter() {
       let userId: string | undefined;
       const linked = await db.findOne<{ userId: string }>({ model: "account", where: [{ field: "providerId", value: "discord" }, { field: "accountId", value: d.id }] });
       if (linked) userId = linked.userId;
+      // A later launch restoring its session: sign in only an account this
+      // Discord user already connected, and never link or create one unasked.
+      else if (create === false) fail("No *doku account is connected to this Discord account yet.", 404);
       else {
         // Same verified email as an existing account → link to it (matches the
         // web's trusted-provider account linking). Otherwise make a new account.
@@ -114,7 +120,7 @@ export function accountRouter() {
       }
       const session = await ctx.internalAdapter.createSession(userId!);
       if (!session) fail("Couldn’t start a session. Please try again.", 500);
-      res.json({ token: session.token });
+      res.json({ token: session.token, discordId: d.id });
     } catch (e) {
       next(e);
     }
@@ -139,7 +145,40 @@ export function accountRouter() {
       const db = await adapter();
       const user = await db.findOne<Record<string, any>>({ model: "user", where: [{ field: "id", value: req.userId! }] });
       if (!user) fail("Account not found.", 404);
-      res.json({ profile: profileOut(user!) });
+      res.json({ profile: profileOut(user!), preferences: await loadPreferences(req.userId!) });
+    } catch (e) {
+      next(e);
+    }
+  });
+
+  // The settings that follow the account between devices. Every change
+  // carries the time it was made, so the most recent one wins everywhere.
+  // Keys a request leaves out are kept, so an older client never erases what
+  // a newer one saved.
+  router.put("/me/preferences", async (req: Req, res, next) => {
+    try {
+      const userId = req.userId!;
+      const settings = portableSettings(req.body?.settings);
+      const made = typeof req.body?.changedAt === "string" ? Date.parse(req.body.changedAt) : NaN;
+      if (!settings || Number.isNaN(made)) fail("Invalid settings.");
+      const changedAt = new Date(Math.min(made, Date.now() + CLOCK_SKEW_MS)).toISOString();
+      const db = await adapter();
+      const stored = await loadPreferences(userId);
+      const data = JSON.stringify({ ...(stored?.settings ?? {}), ...settings });
+      if (data.length > 16000) fail("Settings are too large.");
+      // The same instant from two devices: the larger text wins, so every device agrees.
+      if (!stored || changedAt > stored.changedAt || (changedAt === stored.changedAt && data > JSON.stringify(stored.settings))) {
+        const row = { data, changedAt, updatedAt: new Date() };
+        if (stored) await db.update({ model: "preference", where: [{ field: "userId", value: userId }], update: row });
+        else
+          try {
+            await db.create({ model: "preference", data: { userId, ...row } });
+          } catch {
+            // Two devices raced to create the row; this change still counts.
+            await db.update({ model: "preference", where: [{ field: "userId", value: userId }], update: row });
+          }
+      }
+      res.json(await loadPreferences(userId));
     } catch (e) {
       next(e);
     }
@@ -228,7 +267,7 @@ export function accountRouter() {
       const db = await adapter();
       const user = await db.findOne<Record<string, any>>({ model: "user", where: [{ field: "id", value: req.userId! }] });
       res.set("Content-Disposition", 'attachment; filename="doku-data.json"');
-      res.json({ exportedAt: new Date().toISOString(), profile: { ...profileOut(user!), email: user!.email }, records: await loadRecords(req.userId!) });
+      res.json({ exportedAt: new Date().toISOString(), profile: { ...profileOut(user!), email: user!.email }, preferences: await loadPreferences(req.userId!), records: await loadRecords(req.userId!) });
     } catch (e) {
       next(e);
     }
@@ -241,7 +280,7 @@ export function accountRouter() {
       const db = await adapter();
       const id = req.userId!;
       await deleteFriendships(id);
-      for (const model of ["playRecord", "passkey", "session", "account"])
+      for (const model of ["playRecord", "preference", "passkey", "session", "account"])
         await db.deleteMany({ model, where: [{ field: "userId", value: id }] });
       await db.delete({ model: "user", where: [{ field: "id", value: id }] });
       res.json({ deleted: true });
@@ -259,6 +298,19 @@ async function loadRecords(userId: string): Promise<PlayRecord[]> {
   const db = await adapter();
   const rows = await db.findMany<{ data: string }>({ model: "playRecord", where: [{ field: "userId", value: userId }], limit: 100000 });
   return rows.map((r) => JSON.parse(r.data) as PlayRecord).sort(byTime);
+}
+
+/** The account's synced settings, or null before the first device saves any. */
+async function loadPreferences(userId: string): Promise<{ settings: Record<string, unknown>; changedAt: string } | null> {
+  const db = await adapter();
+  const row = await db.findOne<{ data: string; changedAt: string }>({ model: "preference", where: [{ field: "userId", value: userId }] });
+  if (!row) return null;
+  try {
+    const settings = JSON.parse(row.data);
+    return settings && typeof settings === "object" ? { settings, changedAt: row.changedAt } : null;
+  } catch {
+    return null;
+  }
 }
 
 function profileOut(u: Record<string, any>) {

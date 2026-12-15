@@ -87,6 +87,7 @@ export type DiscordStatus = {
   status: "browser" | "unavailable" | "connected";
   message: string;
   username?: string;
+  userId?: string; // the Discord user playing, so a later launch can sign them back in
   challengeId?: string;
 };
 export type DiscordShareOutcome =
@@ -170,6 +171,7 @@ export async function initializeDiscord(): Promise<DiscordStatus> {
       status: "connected",
       message: "Connected to Discord",
       username: auth.user.username,
+      userId: auth.user.id,
       challengeId,
     };
   } catch {
@@ -183,8 +185,16 @@ export async function initializeDiscord(): Promise<DiscordStatus> {
 /** Credentials for signing in from inside the Activity, without a redirect.
  *  First asks Discord (in-app prompt) for identify + email, so an existing
  *  *doku account with the same verified email is found. If Discord refuses
- *  that, falls back to the launch-time authorization (identify only). */
-export async function discordSignIn(): Promise<{ code: string } | { access_token: string }> {
+ *  that, falls back to the launch-time authorization (identify only).
+ *  With `silent` nothing is asked of the player: only the authorization
+ *  Discord already gave at launch is used. */
+export async function discordSignIn({
+  silent,
+}: { silent?: boolean } = {}): Promise<{ code: string } | { access_token: string }> {
+  if (silent) {
+    if (launchAccessToken) return { access_token: launchAccessToken };
+    throw new Error("Discord sign-in isn’t ready yet. Please try again.");
+  }
   const clientId =
     import.meta.env.VITE_DISCORD_CLIENT_ID || "1548073007950602303";
   let reason = "";
